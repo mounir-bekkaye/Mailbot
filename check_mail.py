@@ -1,4 +1,5 @@
 import os
+import io
 import imaplib
 import email
 from email.header import decode_header
@@ -28,7 +29,23 @@ Output only the final message ready to post to Telegram with no extra commentary
 """,
 )
 
+ALLOWED_EXTENSIONS = (".pdf", ".jpg", ".jpeg", ".png", ".webp", ".gif")
+ALLOWED_MIME_PREFIXES = ("application/pdf", "image/")
+
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
+
+
+def decode_mime_words(raw_value: str) -> str:
+    if not raw_value:
+        return ""
+    parts = decode_header(raw_value)
+    decoded = []
+    for part, encoding in parts:
+        if isinstance(part, bytes):
+            decoded.append(part.decode(encoding or "utf-8", errors="ignore"))
+        else:
+            decoded.append(part)
+    return "".join(decoded)
 
 
 def fetch_unread_from_senders():
@@ -51,23 +68,53 @@ def fetch_unread_from_senders():
 
             _, msg_data = mail.fetch(e_id, "(RFC822)")
             for response_part in msg_data:
-                if isinstance(response_part, tuple):
-                    msg = email.message_from_bytes(response_part[1])
-                    raw_subject = msg["Subject"] or "(No Subject)"
-                    subject, encoding = decode_header(raw_subject)[0]
-                    if isinstance(subject, bytes):
-                        subject = subject.decode(encoding or "utf-8", errors="ignore")
+                if not isinstance(response_part, tuple):
+                    continue
 
-                    body = ""
-                    if msg.is_multipart():
-                        for part in msg.walk():
-                            if part.get_content_type() == "text/plain":
-                                body = part.get_payload(decode=True).decode("utf-8", errors="ignore")
-                                break
-                    else:
-                        body = msg.get_payload(decode=True).decode("utf-8", errors="ignore")
+                msg = email.message_from_bytes(response_part[1])
+                subject = decode_mime_words(msg["Subject"]) or "(No Subject)"
 
-                    extracted.append((sender, subject, body))
+                body = ""
+                attachments = []
+
+                if msg.is_multipart():
+                    for part in msg.walk():
+                        content_type = part.get_content_type().lower()
+                        content_disposition = str(part.get("Content-Disposition") or "").lower()
+                        raw_filename = part.get_filename()
+                        filename = decode_mime_words(raw_filename) if raw_filename else ""
+
+                        # Capture PDF and image attachments (and inline images)
+                        is_attachment_or_inline = (
+                            "attachment" in content_disposition
+                            or bool(filename)
+                            or content_type.startswith("image/")
+                            or content_type == "application/pdf"
+                        )
+
+                        if is_attachment_or_inline and (
+                            content_type.startswith(ALLOWED_MIME_PREFIXES)
+                            or filename.lower().endswith(ALLOWED_EXTENSIONS)
+                        ):
+                            payload = part.get_payload(decode=True)
+                            if payload:
+                                if not filename:
+                                    ext = ".pdf" if content_type == "application/pdf" else ".jpg"
+                                    filename = f"attachment_{len(attachments) + 1}{ext}"
+                                attachments.append((filename, payload))
+                            continue
+
+                        # Grab plain text body
+                        if content_type == "text/plain" and "attachment" not in content_disposition:
+                            payload = part.get_payload(decode=True)
+                            if payload and not body:
+                                body = payload.decode("utf-8", errors="ignore")
+                else:
+                    payload = msg.get_payload(decode=True)
+                    if payload:
+                        body = payload.decode("utf-8", errors="ignore")
+
+                extracted.append((sender, subject, body, attachments))
 
     mail.logout()
     return extracted
@@ -93,11 +140,18 @@ async def main():
         return
 
     async with TelegramClient(StringSession(TG_STRING_SESSION), TG_API_ID, TG_API_HASH) as tg:
-        for sender, subject, body in emails:
+        for sender, subject, body, attachments in emails:
             formatted = process_with_ai(subject, body)
             message_text = f"**New Update ({sender})**\n**Subject:** {subject}\n\n{formatted}"
             await tg.send_message(TARGET_GROUP, message_text)
-            print(f"Delivered from {sender}: {subject}")
+
+            for filename, data in attachments:
+                file_obj = io.BytesIO(data)
+                file_obj.name = filename
+                await tg.send_file(TARGET_GROUP, file_obj, caption=filename)
+                print(f"Sent attachment: {filename}")
+
+            print(f"Delivered from {sender}: {subject} ({len(attachments)} attachment(s))")
 
 
 if __name__ == "__main__":
